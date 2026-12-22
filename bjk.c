@@ -29,6 +29,9 @@ double sum_y;
 int m_slope;
 int b_intercept;
 
+double* clean_geno;
+double* clean_pheno;
+
 void bjk_clear() {
     num_bytes_SNP_geno, index_last_word, bit_mask = 0;
     fam_size_unfiltered, N = 0;
@@ -62,7 +65,7 @@ int main (int argc, char* argv[]) {
 }
 
 int bjk_calculate(int geno_d, int geno_m) {
-    fit_linear_model(NULL, NULL);
+    
 }
 
 int fit_linear_model (double * geno, double* pheno) {
@@ -89,7 +92,55 @@ void load_raw_geno (char* file_name) {
     int fam_size = (fam_size_unfiltered + 31)/ 32;
     intptr_t * buffer = calloc (fam_size, sizeof(uintptr_t)); // 2 bits per geno, round to nearest word size
     while (!load_raw2(num_bytes_SNP_geno, index_last_word, bit_mask, geno_file, buffer)) {
-        
+        for (int i = 0; i < fam_size_unfiltered; i++) {
+            double *genotypes = malloc(fam_size_unfiltered * sizeof(double));
+            switch(EXTRACT_2BIT_GENO(buffer, i)) {
+                case 0:
+                    genotypes[i] = 0.0;
+                    break;
+                case 2:
+                    genotypes[i] = 1.0;
+                    break;
+                case 3:
+                    genotypes[i] = 2.0;
+                    break;
+                default: 
+                    genotypes[i] = -1.0;
+                    break;                
+            }
+        }
+    }
+}
+
+void load_raw_pheno (char* file_name) { //.fam file
+    FILE* pheno_file = fopen(file_name, "rb");
+    char* line;
+    size_t len;
+    char* delims = "%[^_]_%[^_]_%[^_]_%[^_]_%[^_]_";
+    double* pheno_buffer = malloc(sizeof(double) * fam_size_unfiltered);
+
+    int index = 0;
+    while (getline(&line, &len, pheno_file) != -1) {
+        char* fid;
+        char* wfid; // within-family
+        char* wfidd; // within-family dad
+        char* wfidm; //within-family mom
+        int sex_code;
+        int pheno_val;
+        sscanf(line, delims, fid, wfid, wfidd, wfidm, sex_code, pheno_val); // extract .fam cols
+        pheno_buffer[index] = pheno_val;
+        index++;
+    }
+}
+
+void clean_values (double* geno, double* pheno) {
+    N = 0; 
+    for (int i = 0; i < fam_size_unfiltered; i++) {
+        if (geno[i] != -1 && pheno[i] != 0 && pheno[i] != -9) { // also have to check NaN for pheno in future
+            clean_geno[N] = geno[i];
+            clean_pheno[N] = pheno[i];
+            N++;
+        }
     }
 }
 
