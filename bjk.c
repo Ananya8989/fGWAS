@@ -3,10 +3,8 @@
 #include "plink_common.h"
 #include <stdio.h>
 #include <stdbool.h>
+#include "bjk.h"
 
-// defined as a macro since type of idx can vary; might want a debug
-// compilation mode which performs type-checking, though
-#define EXTRACT_2BIT_GENO(ulptr, idx) (((ulptr)[(idx) / BITCT2] >> (2 * ((idx) % BITCT2))) & 3) // Macro from plink 1.9
 
 // vals from plink 1.9
 uintptr_t num_bytes_SNP_geno;
@@ -15,27 +13,16 @@ uintptr_t bit_mask;
 int fam_size_unfiltered;
 int N;
 
-#define NUM_THREADS 8
 int bjk_m; // num of replicates
 int bjk_d; // num of removed
 bool blkjck;
 bool cluster;
 char* covariates;
 char* bfile_name;
-double sum_xy;
-int sum_x2;
-int sum_x;
-double sum_y;
-int m_slope;
-int b_intercept;
-
-double* clean_geno;
-double* clean_pheno;
 
 void bjk_clear() {
     num_bytes_SNP_geno, index_last_word, bit_mask = 0;
     fam_size_unfiltered, N = 0;
-    sum_xy, sum_x2, sum_x, sum_y, m_slope, b_intercept = 0;
 }
 
 int main (int argc, char* argv[]) {
@@ -52,23 +39,53 @@ int main (int argc, char* argv[]) {
     blkjck = argv[4];
     cluster = argv[5];
 
-    pthread_t threads[NUM_THREADS];
-    
-    for (int i = 0; i < NUM_THREADS; i++) {
-        threads[i] = bjk_calculate(bjk_d, bjk_m);
+   exit(0);
+}
+
+int bjk_calculate(double* geno, double* pheno) {
+
+    int* bjk_replicates = malloc(sizeof(int) * bjk_m);
+    pthread_t threads[bjk_m];
+    int i = 0;
+
+    while (i < bjk_m) {
+
+        int begin = i;
+        for (; i < NUM_THREADS + begin; i++) {
+            struct replicates_args *args = malloc(sizeof(struct replicates_args));
+            args->geno = geno;
+            args->pheno = pheno;
+            args->replicates = bjk_replicates;
+            args->index = i;
+            pthread_create(threads[i], NULL, bjk_replicate, args);
+        }
+        i = begin;
+        for (; i < NUM_THREADS + begin; i++) {
+            int exit_status;
+            pthread_join(threads[i], &exit_status);
+        }
     }
-    for (int i = 0; i < NUM_THREADS; i++) {
-        int exit_status;
-        pthread_join(threads[i], &exit_status);
-    }
+
     exit(0);
 }
 
-int bjk_calculate(int geno_d, int geno_m) {
-    
+int bjk_replicate (struct replicates_args *args) {
+    // bjk_remove_indices <- sample.int(sample_size, bjk_d)
+    int remove_indices[bjk_d];
+    unsigned int seed;
+    for (int i = 0; i < bjk_d; i++) {
+        remove_indices[i] = rand_r(&seed) / (RAND_MAX / N + 1);
+    }
+    // fit_m <- glm(trait[-bjk_remove_indices] ~ snp_geno[-bjk_remove_indices], family = binomial) // refit the data without the removed d indices
+    // beta_hat_m <- coef(fit_m)[2]
+    // bjk_replicates[l] <- beta_hat_m
 }
 
-int fit_linear_model (double * geno, double* pheno) {
+struct lin_reg* fit_linear_model (double * geno, double* pheno) {
+    double sum_xy;
+    int sum_x2;
+    int sum_x;
+    double sum_y;
     for (int i = 0; i < N; i++) {
        sum_xy += geno[i] * pheno[i];
        sum_x += geno[i];
@@ -79,40 +96,64 @@ int fit_linear_model (double * geno, double* pheno) {
     double m_denom = (N * sum_x2) - (sum_x * sum_x);
 
     if (!m_denom || !N) {
-        return -1; // failure, divide by 0 -> prob have to deal with this in another way in the future
+        return NULL; // failure, divide by 0 -> prob have to deal with this in another way in the future
     }
 
-    m_slope = m_num / m_denom;
-    b_intercept = (sum_y - (m_slope * sum_x)) / N;
-    return 0;
+    struct lin_reg *lin_results = malloc(sizeof (struct lin_reg));
+    lin_results->m_slope = m_num / m_denom;
+    lin_results->b_intercept = (sum_y - (lin_results->m_slope * sum_x)) / N;
+    return lin_results;
 }
 
-void load_raw_geno (char* file_name) {
+void run_snps (char* file_name) {
     FILE* geno_file = fopen(file_name, "rb");
     int fam_size = (fam_size_unfiltered + 31)/ 32;
     intptr_t * buffer = calloc (fam_size, sizeof(uintptr_t)); // 2 bits per geno, round to nearest word size
+    read_fam (file_name);
+    double* raw_phenotypes = load_raw_pheno(file_name);
     while (!load_raw2(num_bytes_SNP_geno, index_last_word, bit_mask, geno_file, buffer)) {
-        for (int i = 0; i < fam_size_unfiltered; i++) {
-            double *genotypes = malloc(fam_size_unfiltered * sizeof(double));
-            switch(EXTRACT_2BIT_GENO(buffer, i)) {
-                case 0:
-                    genotypes[i] = 0.0;
-                    break;
-                case 2:
-                    genotypes[i] = 1.0;
-                    break;
-                case 3:
-                    genotypes[i] = 2.0;
-                    break;
-                default: 
-                    genotypes[i] = -1.0;
-                    break;                
+        double* raw_genotypes = load_raw_geno(buffer);
+        struct clean_geno_pheno* clean_vals = clean_values(raw_genotypes, raw_phenotypes);
+        struct lin_reg* linear_model = fit_linear_model(clean_vals->geno, clean_vals->pheno);
+        if(linear_model){
+            
+            if (blkjck) { // do bjk SE calculation
+                bjk_calculate(clean_vals->geno, clean_vals->pheno);
             }
+
+            if (cluster) { // do cluster
+
+            }
+
+        } else {
+            // throw error in future
+            return;
         }
     }
 }
 
-void load_raw_pheno (char* file_name) { //.fam file
+double* load_raw_geno (intptr_t* buffer) {
+    double *genotypes = malloc(fam_size_unfiltered * sizeof(double));
+    for (int i = 0; i < fam_size_unfiltered; i++) {
+        switch(EXTRACT_2BIT_GENO(buffer, i)) {
+            case 0:
+                genotypes[i] = 0.0;
+                break;
+            case 2:
+                genotypes[i] = 1.0;
+                break;
+            case 3:
+                genotypes[i] = 2.0;
+                break;
+            default: 
+                genotypes[i] = -1.0;
+                break;                
+        }
+    }
+    return genotypes;
+}
+
+double* load_raw_pheno (char* file_name) { //.fam file
     FILE* pheno_file = fopen(file_name, "rb");
     char* line;
     size_t len;
@@ -131,17 +172,20 @@ void load_raw_pheno (char* file_name) { //.fam file
         pheno_buffer[index] = pheno_val;
         index++;
     }
+    return pheno_buffer;
 }
 
-void clean_values (double* geno, double* pheno) {
-    N = 0; 
+struct clean_geno_pheno* clean_values (double* geno, double* pheno) {
+    N = 0;
+    struct clean_geno_pheno *clean_vals = malloc(sizeof(struct clean_geno_pheno));
     for (int i = 0; i < fam_size_unfiltered; i++) {
         if (geno[i] != -1 && pheno[i] != 0 && pheno[i] != -9) { // also have to check NaN for pheno in future
-            clean_geno[N] = geno[i];
-            clean_pheno[N] = pheno[i];
+            clean_vals->geno[N] = geno[i];
+            clean_vals->pheno[N] = pheno[i];
             N++;
         }
     }
+    return clean_vals;
 }
 
 int read_fam (char* file_name) {
